@@ -10,7 +10,7 @@ AI 驱动的 RSS 新闻聚合与分领域推送系统，支持 400+ 信息源，
 - 框架：asyncio
 - 依赖：feedparser, aiohttp, croniter, markdownify, markdown, python-dotenv, pyyaml, pydantic
 - 构建：pip
-- 测试：pytest
+- 测试：pytest（`pip install -r requirements-dev.txt` 后运行 `pytest -q`）
 
 ## 开发规则
 - 任何代码改动如果与 docs/ 下的文档不一致，必须同步更新对应文档
@@ -20,6 +20,10 @@ AI 驱动的 RSS 新闻聚合与分领域推送系统，支持 400+ 信息源，
 - config 有更新需要即时更新对应文档 `docs/tech-spec.md` 中的`## 配置详解`
 - 新增或修改 domain prompt 时，同步更新 README 和技术规格中的 prompt 路径说明
 - 当需要增加兼容性代码的时候，先询问用户是否需要
+- 测试只保留核心逻辑，供改代码后自检：
+    - 修改 `src/` 后运行 `pytest -q`
+    - 有意改变行为时同步更新对应测试，不为日志格式、请求参数等细节新增测试
+    - 测试失败且无法判断是代码 bug 还是测试过期时，先询问用户，不要擅自把代码改回去迎合测试
 - 代码生成规范:
     - 代码美观、精简与易读性是优先级最高
     - 不需要考虑特别极端的情况

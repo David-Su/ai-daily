@@ -310,36 +310,12 @@ totalEntries: 8
 
 ## 测试
 
-运行主流程轻量测试：
+测试只覆盖核心逻辑，全部使用 fake LLM 和临时目录，不访问网络，主要供 AI 改代码后自检：
 
 ```bash
-pytest tests/test_flow.py -v
+pip install -r requirements-dev.txt
+pytest -q
 ```
-
-`tests/test_flow.py` 默认读取根目录 `config.yaml`，覆盖配置校验、非法配置退出、RSS 源合并、HTML 转 Markdown、fake LLM 评分、domain digest、存储筛选和 Gmail 邮件构建。
-
-真实 RSS、LLM 和推送调试默认关闭。需要调试时直接修改 `tests/test_flow.py` 顶部开关：
-
-```python
-RUN_REAL_RSS_FETCH = True
-RUN_REAL_LLM_SCORE = True
-RUN_REAL_LLM_DIGEST = True
-RUN_REAL_PUSH = True
-DEBUG_DOMAIN = "AI"
-```
-
-### 用指定 fetch 文件跑汇总推送
-
-`run_push_job_with_fetch_file(fetch_file, monkeypatch, data_dir)` 把任意 fetch JSON 复制到临时目录，重写 `fetched_at` 让全部条目进入待推送集合，再执行一次完整 `run_push_job()`，返回生成的 push 文件路径。fetch 读取、push 写入都隔离在 `data_dir`，不会污染 `news-data/`。
-
-调试真实 digest 时改 `tests/test_flow.py` 顶部：
-
-```python
-DEBUG_FETCH_FILE = "news-data/fetch-2026-08-16.json"
-RUN_REAL_PUSH_JOB = True
-```
-
-只有 `RUN_REAL_PUSH = True` 时才会真正发送到推送平台，否则推送内容仅打印到控制台。
 
 ## 扩展指南
 
@@ -447,13 +423,13 @@ ai-daily/
 │       ├── investment/digest.md
 │       └── monetization/digest.md
 ├── tests/
-│   └── test_flow.py
 ├── resources/
 │   └── rss.opml
 ├── config.yaml
 ├── docker-compose.yml
 ├── Dockerfile
-└── requirements.txt
+├── requirements.txt
+└── requirements-dev.txt
 ```
 
 ## RSS 源说明
