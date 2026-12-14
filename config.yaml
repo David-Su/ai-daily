@@ -4,7 +4,7 @@
 # 评分筛选
 filter:
   # 汇总推送的最低分
-  min_score: 70
+  min_score: 75
   # 达到该分数触发即时推送
   hot_threshold: 90
   # 收集待推送条目回溯天数
@@ -23,7 +23,7 @@ dedupe:
   # 模糊去重相似度阈值
   content_threshold: 90
   # 被拒链接在内存中的有效期（小时）
-  rejected_ttl_hours: 24
+  rejected_ttl_hours: 168
 
 # 调度
 schedule:
@@ -65,7 +65,7 @@ llm:
   # API Key 对应的环境变量名
   apiKeyName: OPENROUTER_API_KEY
   # 单次评分 prompt 字符上限
-  max_prompt_chars: 40000
+  max_prompt_chars: 60000
   # digest 输入 token 上限
   digest_max_input_tokens: 500000
   max_concurrent_batches: 3

@@ -7,6 +7,7 @@ import tempfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from rapidfuzz import fuzz
 
@@ -69,11 +70,40 @@ pushTime: "{notify_time}"
 
 _LEADING_NOISE_RE = re.compile(r"^[\W\d_]+", flags=re.UNICODE)
 _WHITESPACE_RE = re.compile(r"\s+")
+_TRACKING_QUERY_PARAMS = frozenset({"source", "feed_item_type", "ref", "fbclid", "gclid"})
 
 
 def _clean_title(raw: str) -> str:
     """剥离标题前导的 emoji / 数字序号 / 标点，仅保留文字主体"""
     return _LEADING_NOISE_RE.sub("", raw).strip()
+
+
+def normalize_url(url: str) -> str:
+    """归一化链接用于去重：剥离锚点与常见追踪参数，统一大小写与尾斜杠。"""
+    if not url:
+        return ""
+    raw = str(url).strip()
+    parsed = urlparse(raw)
+    if not parsed.scheme or not parsed.netloc:
+        return raw
+    query_pairs = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if not (
+            key.lower().startswith(("utm_", "syn-"))
+            or key.lower() in _TRACKING_QUERY_PARAMS
+        )
+    ]
+    return urlunparse(
+        (
+            parsed.scheme.lower(),
+            parsed.netloc.lower(),
+            parsed.path.rstrip("/"),
+            "",
+            urlencode(query_pairs),
+            "",
+        )
+    )
 
 
 def normalize_dedupe_text(value: str) -> str:
@@ -86,7 +116,7 @@ def normalize_dedupe_text(value: str) -> str:
 def build_dedupe_entry(entry: Dict) -> Dict[str, str]:
     """把普通条目转换为去重 entry"""
     return {
-        "link": entry.get("link") or "",
+        "link": normalize_url(entry.get("link") or ""),
         "title": normalize_dedupe_text(entry.get("title", "")),
         "content": normalize_dedupe_text(entry.get("content", "")),
     }
@@ -365,12 +395,13 @@ def append_entries(filepath: str, new_entries: List[Dict], meta: Dict = None):
     if meta:
         data["meta"].update(meta)
 
-    # 去重：基于link字段
-    existing_links = {e.get("link") for e in data["entries"]}
+    # 去重：基于归一化 link 字段，保留原始 link 原样入库
+    existing_links = {normalize_url(e.get("link") or "") for e in data["entries"]}
     for entry in new_entries:
-        if entry.get("link") not in existing_links:
+        norm_link = normalize_url(entry.get("link") or "")
+        if norm_link not in existing_links:
             data["entries"].append(entry)
-            existing_links.add(entry.get("link"))
+            existing_links.add(norm_link)
 
     # 保存
     save_fetch_file(filepath, data["meta"], data["entries"])
@@ -410,40 +441,35 @@ def save_push_file(
     with open(path, "w", encoding="utf-8") as f:
         f.write(frontmatter + content)
 
-def _load_recent_fetch_entries(filepath: str, threshold: int = 150) -> List[Dict]:
-    """按 load_existing_links 相同的跨天策略读取近期 fetch 条目
-
-    如果当天时间已超过 threshold 分钟，则只需加载当天文件；
-    否则需要同时加载当天和昨天的文件（用于处理跨天边界情况）。
-
-    Args:
-        filepath: 当天的 fetch 文件路径
-        threshold: 阈值（分钟），超过此时间只加载当天文件
-    """
+def _load_recent_fetch_entries(filepath: str, keep_days: int = 7) -> List[Dict]:
+    """加载当前文件及最近 keep_days 天内的 fetch 条目用于跨天去重。"""
     tz = get_timezone()
-    now = datetime.now(tz)
-    current_minutes = now.hour * 60 + now.minute
+    today = datetime.now(tz).date()
+    data_dir = str(Path(filepath).parent) if filepath else "news-data"
 
     files = [filepath] if filepath else []
-    if current_minutes < threshold:
-        yesterday = (now - timedelta(days=1)).date()
-        data_dir = str(Path(filepath).parent) if filepath else "news-data"
-        files.append(get_fetch_file(yesterday, data_dir))
+    for offset in range(keep_days):
+        day = today - timedelta(days=offset)
+        files.append(get_fetch_file(day, data_dir))
 
     entries = []
     seen_files = set()
     for file in files:
-        if not file or file in seen_files or not Path(file).exists():
+        if not file:
             continue
-        seen_files.add(file)
+        path = Path(file)
+        resolved = str(path.resolve())
+        if resolved in seen_files or not path.exists():
+            continue
+        seen_files.add(resolved)
         entries.extend(read_entries(file))
 
     return entries
 
 
-def load_existing_dedupe_keys(filepath: str, threshold: int = 150) -> List[Dict[str, str]]:
+def load_existing_dedupe_keys(filepath: str, keep_days: int = 7) -> List[Dict[str, str]]:
     """加载近期条目的去重指纹 entry"""
-    entries = _load_recent_fetch_entries(filepath, threshold)
+    entries = _load_recent_fetch_entries(filepath, keep_days)
     dedupe_entries = []
     for entry in entries:
         dedupe_entry = build_dedupe_entry(entry)

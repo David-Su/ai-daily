@@ -177,11 +177,9 @@ def _install_llm_http(monkeypatch, replies, **llm_overrides):
         SimpleNamespace(ClientSession=FakeSession, ClientError=aiohttp.ClientError),
     )
     monkeypatch.setattr(llm_module.asyncio, "sleep", no_wait)
-    custom_llm = _llm_config(
-        baseUrl="https://example.com/v1",
-        apiKeyName="TEST_LLM_API_KEY",
-        **overrides,
-    )
+    overrides.setdefault("baseUrl", "https://example.com/v1")
+    overrides.setdefault("apiKeyName", "TEST_LLM_API_KEY")
+    custom_llm = _llm_config(**overrides)
     monkeypatch.setenv("TEST_LLM_API_KEY", "test-key")
     if custom_llm.fallback is not None:
         monkeypatch.setenv(custom_llm.fallback.apiKeyName, "fallback-key")
@@ -1076,7 +1074,9 @@ async def test_call_sites_use_expected_model_tier(monkeypatch, task, expected_ti
     entries[0]["summary"] = "Release summary"
     captured = {}
 
-    async def fake_call_llm(prompt, tier, response_format=None):
+    async def fake_call_llm(
+        prompt, tier, response_format=None, system_prompt=None, session_id=None
+    ):
         captured["tier"] = tier
         if response_format:
             return json.dumps({"items": []})
@@ -1537,8 +1537,12 @@ async def test_score_step_with_fake_llm(monkeypatch):
     domain = _domain(config)
     entries = _sample_entries(domain)
 
-    async def fake_call_llm(prompt, tier, response_format=None):
+    async def fake_call_llm(
+        prompt, tier, response_format=None, system_prompt=None, session_id=None
+    ):
         assert entries[0]["title"] in prompt
+        assert system_prompt
+        assert session_id
         assert response_format == {"type": "json_object"}
         return json.dumps(
             {
@@ -1583,7 +1587,9 @@ async def test_score_batch_reports_successful_omissions(monkeypatch, max_prompt_
     custom_llm = _llm_config(max_prompt_chars=max_prompt_chars)
     _install_config(_config().model_copy(update={"llm": custom_llm}))
 
-    async def fake_call(prompt, tier, response_format=None):
+    async def fake_call(
+        prompt, tier, response_format=None, system_prompt=None, session_id=None
+    ):
         items = []
         if entries[0]["title"] in prompt:
             items.append({"id": 0, "domain": domain, "score": 88})
@@ -1630,7 +1636,9 @@ async def test_score_batch_failed_first_batch_preserves_ids_and_filter_log(monke
     })
     _install_config(_config().model_copy(update={"llm": _llm_config(max_prompt_chars=1)}))
 
-    async def fake_call(prompt, tier, response_format=None):
+    async def fake_call(
+        prompt, tier, response_format=None, system_prompt=None, session_id=None
+    ):
         if entries[0]["title"] in prompt:
             raise asyncio.TimeoutError()
         if entries[1]["title"] in prompt:
@@ -1959,7 +1967,7 @@ def test_fetch_dedupe_keys_cover_title_content_and_append(tmp_path):
         ],
     )
 
-    keys = load_existing_dedupe_keys(today_file, threshold=24 * 60 + 1)
+    keys = load_existing_dedupe_keys(today_file, keep_days=7)
 
     assert keys == [
         {
@@ -2062,6 +2070,213 @@ def test_rapidfuzz_content_dedupe_detects_near_duplicate():
         keys,
         get_config().dedupe.content_threshold,
     )
+
+
+def test_cross_day_dedupe_loads_keep_days_and_normalizes_urls(tmp_path):
+    """跨天去重加载最近 keep_days 天文件，并按归一化 URL 识别 #replyN 和追踪参数重复。"""
+    from src.storage import normalize_url
+
+    assert normalize_url("https://www.v2ex.com/t/1251072#reply3") == "https://www.v2ex.com/t/1251072"
+    assert (
+        normalize_url("https://seekingalpha.com/news/1?utm_source=rss&feed_item_type=news")
+        == "https://seekingalpha.com/news/1"
+    )
+    assert (
+        normalize_url("https://news.ycombinator.com/item?id=50195095")
+        == "https://news.ycombinator.com/item?id=50195095"
+    )
+
+    now = datetime.now(get_timezone())
+    today_file = get_fetch_file(now.date(), str(tmp_path))
+    five_days_ago_file = get_fetch_file((now - timedelta(days=5)).date(), str(tmp_path))
+    eight_days_ago_file = get_fetch_file((now - timedelta(days=8)).date(), str(tmp_path))
+
+    save_fetch_file(
+        five_days_ago_file,
+        {"date": (now - timedelta(days=5)).date().isoformat()},
+        [
+            {
+                "title": "Dateless Google Post",
+                "link": "https://developers.googleblog.com/post-a/?utm_source=rss#top",
+                "content": "Body A",
+            }
+        ],
+    )
+    save_fetch_file(
+        eight_days_ago_file,
+        {"date": (now - timedelta(days=8)).date().isoformat()},
+        [
+            {
+                "title": "Expired Post",
+                "link": "https://example.com/too-old",
+                "content": "Body old",
+            }
+        ],
+    )
+
+    keys = load_existing_dedupe_keys(today_file, keep_days=7)
+    assert is_duplicate_entry(
+        {
+            "title": "Different Title",
+            "link": "https://developers.googleblog.com/post-a",
+            "content": "Different Body",
+        },
+        keys,
+    )
+    assert not is_duplicate_entry(
+        {
+            "title": "Another Title",
+            "link": "https://example.com/too-old",
+            "content": "Different Body",
+        },
+        keys,
+    )
+
+    # append_entries 按归一化链接去重，但保留原始链接
+    append_entries(
+        today_file,
+        [
+            {"title": "T1", "link": "https://www.v2ex.com/t/100#reply0", "content": "C1"},
+            {"title": "T1", "link": "https://www.v2ex.com/t/100#reply4", "content": "C1"},
+        ],
+    )
+    saved = read_entries(today_file)
+    assert [item["link"] for item in saved] == ["https://www.v2ex.com/t/100#reply0"]
+
+
+@pytest.mark.asyncio
+async def test_call_llm_injects_openrouter_fields_only_for_openrouter_host(monkeypatch):
+    import src.llm as llm_module
+
+    # 1) 非 OpenRouter 主接口不注入 provider / session_id；OpenRouter 兜底只注入 provider（不带 session_id）
+    requests, _ = _install_llm_http(
+        monkeypatch,
+        [(404, "missing"), (200, "fallback ok")],
+        baseUrl="https://example.com/v1",
+        fallback=_fallback_endpoint(baseUrl="https://openrouter.ai/api/v1"),
+        max_retries=1,
+    )
+
+    result = await llm_module.call_llm(
+        "user payload",
+        ModelTier.LOW,
+        system_prompt="system rules",
+        session_id="score-session-1",
+    )
+
+    assert result == "fallback ok"
+    non_or_payload = requests[0][1]["json"]
+    or_fallback_payload = requests[1][1]["json"]
+    assert non_or_payload["messages"] == [
+        {"role": "system", "content": "system rules"},
+        {"role": "user", "content": "user payload"},
+    ]
+    assert "provider" not in non_or_payload
+    assert "session_id" not in non_or_payload
+    assert or_fallback_payload["provider"] == {"sort": "price"}
+    assert "session_id" not in or_fallback_payload
+
+    # 2) OpenRouter 主接口首尝试带 session_id，重试时剥离 session_id 避免粘滞故障节点
+    or_requests, _ = _install_llm_http(
+        monkeypatch,
+        [(503, "upstream down"), (200, "retry ok")],
+        baseUrl="https://openrouter.ai/api/v1",
+        max_retries=2,
+    )
+
+    retry_result = await llm_module.call_llm(
+        "user payload",
+        ModelTier.LOW,
+        system_prompt="system rules",
+        session_id="score-session-2",
+    )
+
+    assert retry_result == "retry ok"
+    first_try = or_requests[0][1]["json"]
+    second_try = or_requests[1][1]["json"]
+    assert first_try["provider"] == {"sort": "price"}
+    assert first_try["session_id"] == "score-session-2"
+    assert second_try["provider"] == {"sort": "price"}
+    assert "session_id" not in second_try
+
+
+@pytest.mark.asyncio
+async def test_score_batch_warms_first_batch_and_shares_system_and_session(monkeypatch):
+    import src.llm as llm_module
+
+    domain = _domain(_config())
+    entries = [
+        {**_sample_entries(domain)[0], "title": f"Entry {i}", "link": f"https://example.com/{i}"}
+        for i in range(3)
+    ]
+    _install_config(_config().model_copy(update={"llm": _llm_config(max_prompt_chars=1)}))
+
+    events = []
+    seen_system_prompts = []
+    seen_session_ids = []
+
+    async def fake_call_llm(
+        prompt, tier, response_format=None, system_prompt=None, session_id=None
+    ):
+        batch_idx = len(seen_system_prompts)
+        events.append(("start", batch_idx))
+        seen_system_prompts.append(system_prompt)
+        seen_session_ids.append(session_id)
+        await asyncio.sleep(0.01)
+        events.append(("end", batch_idx))
+        parsed = json.loads(prompt)
+        item_id = parsed[0]["id"]
+        return json.dumps(
+            {"items": [{"id": item_id, "domain": domain, "score": 80, "tags": [], "summary": "ok"}]}
+        )
+
+    monkeypatch.setattr(llm_module, "call_llm", fake_call_llm)
+
+    scored, rejected = await score_batch(entries)
+
+    assert len(scored) == 3
+    assert rejected == []
+    # 第 1 批必须先结束预热缓存，后续批次才会启动
+    assert events.index(("end", 0)) < events.index(("start", 1))
+    assert events.index(("end", 0)) < events.index(("start", 2))
+    assert len(set(seen_system_prompts)) == 1
+    assert len(set(seen_session_ids)) == 1
+    assert seen_session_ids[0].startswith("score-")
+
+
+@pytest.mark.asyncio
+async def test_score_batch_rotates_session_id_when_first_batch_fails(monkeypatch):
+    import src.llm as llm_module
+
+    domain = _domain(_config())
+    entries = [
+        {**_sample_entries(domain)[0], "title": f"Entry {i}", "link": f"https://example.com/{i}"}
+        for i in range(3)
+    ]
+    _install_config(_config().model_copy(update={"llm": _llm_config(max_prompt_chars=1)}))
+
+    seen_session_ids = []
+
+    async def fake_call_llm(
+        prompt, tier, response_format=None, system_prompt=None, session_id=None
+    ):
+        seen_session_ids.append(session_id)
+        parsed = json.loads(prompt)
+        item_id = parsed[0]["id"]
+        if item_id == 0:
+            raise asyncio.TimeoutError()
+        return json.dumps(
+            {"items": [{"id": item_id, "domain": domain, "score": 80, "tags": [], "summary": "ok"}]}
+        )
+
+    monkeypatch.setattr(llm_module, "call_llm", fake_call_llm)
+
+    scored, rejected = await score_batch(entries)
+
+    assert len(scored) == 2
+    assert rejected == []
+    assert seen_session_ids[0] != seen_session_ids[1]
+    assert seen_session_ids[1] == seen_session_ids[2]
 
 
 def test_push_message_can_be_built_from_config(monkeypatch):

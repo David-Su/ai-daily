@@ -7,9 +7,13 @@ import re
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+from uuid import uuid4
 
 from src.config import LLMConfig, ModelTier, get_config
 from src.processor import clean_for_llm
+
+SCORE_CONTENT_MAX_CHARS = 1000
 
 # 仅重试临时性 HTTP 故障；认证、请求参数和上下文超限等 4xx 错误需要人工修复。
 RETRYABLE_STATUS_CODES = frozenset(
@@ -77,19 +81,29 @@ def load_prompt(prompt_path: str, **kwargs) -> str:
     return template
 
 
+def _is_openrouter_url(url: str) -> bool:
+    """判断请求目标是否为 OpenRouter 接口。"""
+    host = (urlparse(url).hostname or "").lower()
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
+
 async def call_llm(
         prompt: str,
         tier: ModelTier,
         response_format: Optional[Dict] = None,
         allow_fallback: bool = True,
+        system_prompt: Optional[str] = None,
+        session_id: Optional[str] = None,
 ) -> str:
     """调用LLM API - 统一使用OpenAI兼容接口
 
     Args:
-        prompt: 完整提示词
+        prompt: 用户提示词
         tier: 模型档位；调用方必须显式声明，失败不会跨档回落
         response_format: 可选的结构化输出配置
         allow_fallback: 主模型失败后是否改用 llm.fallback 再请求一次
+        system_prompt: 可选的系统提示词，提供时拆分为 system/user 双消息以利前缀缓存
+        session_id: 可选会话标识，OpenRouter 端点用于粘性路由以复用缓存
     """
     config = get_config().llm
     model = config.model_for(tier)
@@ -109,9 +123,14 @@ async def call_llm(
             "Content-Type": "application/json",
         }
 
+    messages = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": prompt})
+
     payload = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": messages,
         "temperature": 0.3,
     }
 
@@ -132,8 +151,18 @@ async def call_llm(
     def generate_error(msg):
         return RuntimeError(f"LLM API错误: {msg}")
 
-    async def request_once(session, model_name: str, request_url: str, request_headers):
+    async def request_once(
+        session,
+        model_name: str,
+        request_url: str,
+        request_headers,
+        use_session_id: bool = True,
+    ):
         request_payload = {**payload, "model": model_name}
+        if _is_openrouter_url(request_url):
+            request_payload["provider"] = {"sort": "price"}
+            if session_id and use_session_id:
+                request_payload["session_id"] = session_id
         async with session.post(
                 request_url, headers=request_headers, json=request_payload
         ) as resp:
@@ -151,7 +180,7 @@ async def call_llm(
         for attempt in range(max_retries):
             try:
                 content, last_error, status = await request_once(
-                    session, model, url, headers
+                    session, model, url, headers, use_session_id=(attempt == 0)
                 )
             except (asyncio.TimeoutError, aiohttp.ClientError) as e:
                 last_error = e
@@ -178,6 +207,7 @@ async def call_llm(
                 fallback.model,
                 fallback_url,
                 auth_headers(fallback_key),
+                use_session_id=False,
             )
             if content is not None:
                 print(
@@ -222,34 +252,34 @@ async def check_llm_available() -> None:
         raise RuntimeError("LLM可用性检查失败: " + "; ".join(failures))
 
 
-def _build_batch_prompt(config: LLMConfig, entries: List[Dict]) -> str:
-    """构建批量评分prompt"""
-    # 构建领域归类标准与评分标准
+def _format_score_entry(entry: Dict) -> Dict:
+    """构建单条评分输入（仅保留必要字段；正文先清洗再截断）。"""
+    return {
+        "id": entry["id"],
+        "title": entry.get("title", "无标题"),
+        "source": entry.get("source", "未知来源"),
+        "published": entry.get("published", ""),
+        "content": clean_for_llm(entry.get("content", ""))[:SCORE_CONTENT_MAX_CHARS],
+    }
+
+
+def _build_score_system_prompt(config: LLMConfig, min_score: int) -> str:
+    """构建批量评分静态 system prompt，同一轮所有批次保持字节一致。"""
     domain_standard = _build_domain_sections(config, "domain_standard")
     score_standard = _build_domain_sections(config, "score_standard")
-    # 构建领域列表
     domain_list = _build_domain_list(config)
-
-    # 构建entries JSON列表（只包含必要字段；正文先清洗再截断）
-    entries_for_llm = [
-        {
-            "id": e["id"],
-            "title": e.get("title", "无标题"),
-            "source": e.get("source", "未知来源"),
-            "published": e.get("published", ""),
-            "content": clean_for_llm(e.get("content", ""))[:2000],  # 限制内容长度
-        }
-        for e in entries
-    ]
-    entries_json = compact_json(entries_for_llm)
-
     return load_prompt(
         config.prompts.score_batch,
-        entries_json=entries_json,
         domain_standard=domain_standard,
         score_standard=score_standard,
         domain_list=domain_list,
+        min_score=min_score,
     )
+
+
+def _build_score_user_prompt(entries: List[Dict]) -> str:
+    """构建批量评分动态 user prompt（单批紧凑 JSON 数组）。"""
+    return compact_json([_format_score_entry(e) for e in entries])
 
 
 def _build_domain_list(config: LLMConfig) -> str:
@@ -333,19 +363,8 @@ def _split_entries_for_batch(
             **entry,
             "id": index,
         }
-        # 估算该entry在JSON中的字符数（与评分输入同样先清洗）
-        entry_chars = len(
-            json.dumps(
-                {
-                    "id": new_entry.get("id", 0),
-                    "title": new_entry.get("title", ""),
-                    "source": new_entry.get("source", ""),
-                    "published": new_entry.get("published", ""),
-                    "content": clean_for_llm(new_entry.get("content", ""))[:2000],
-                },
-                ensure_ascii=False,
-            )
-        )
+        # 估算该entry在JSON中的字符数（与评分输入同样先清洗截断）
+        entry_chars = len(compact_json(_format_score_entry(new_entry)))
 
         # 如果当前批次加上这个entry会超出限制，且当前批次不为空，则创建新批次
         if current_chars + entry_chars + overhead > max_prompt_chars and current_batch:
@@ -392,16 +411,21 @@ def _reconcile_batch_results(
 
 
 async def _score_single_batch(
-        entries: List[Dict], config: LLMConfig, batch_index: int = 0
+        entries: List[Dict],
+        system_prompt: str,
+        batch_index: int = 0,
+        session_id: Optional[str] = None,
 ) -> Optional[List[Dict]]:
     """对单批entries进行评分"""
-    # 从config获取批量评分提示词路径
-
-    prompt = _build_batch_prompt(config, entries)
+    user_prompt = _build_score_user_prompt(entries)
 
     try:
         response = await call_llm(
-            prompt, ModelTier.LOW, response_format={"type": "json_object"}
+            user_prompt,
+            ModelTier.LOW,
+            response_format={"type": "json_object"},
+            system_prompt=system_prompt,
+            session_id=session_id,
         )
         results = _parse_score_response(response)
 
@@ -422,11 +446,12 @@ async def score_batch(entries: List[Dict]) -> Tuple[List[Dict], List[str]]:
 
     根据数据量自动决定分批策略：
     - 小批量：一次性发送
-    - 大批量：分成多个批次并行处理
+    - 大批量：先发第 1 批预热前缀缓存，再共用同一 session_id 并行处理其余批次
 
     返回评分结果与成功批次中未入选的链接；失败批次不计入被拒。
     """
-    config = get_config().llm
+    app_config = get_config()
+    config = app_config.llm
 
     if not entries:
         return [], []
@@ -434,22 +459,38 @@ async def score_batch(entries: List[Dict]) -> Tuple[List[Dict], List[str]]:
     # 获取分批配置
     max_prompt_chars = config.max_prompt_chars
     max_concurrent_batches = config.max_concurrent_batches
-    # 分批
-    prompt_chars = len(_build_batch_prompt(config, []))
-    batches = _split_entries_for_batch(entries, max_prompt_chars, prompt_chars)
+    system_prompt = _build_score_system_prompt(config, app_config.filter.min_score)
+    batches = _split_entries_for_batch(entries, max_prompt_chars, len(system_prompt))
     print(f"📦 分成 {len(batches)} 个批次评分 (共 {len(entries)} 条)")
 
-    # 多批并行处理（限制并发数）
-    semaphore = asyncio.Semaphore(max_concurrent_batches)
+    session_id = f"score-{uuid4().hex}"
+    first_result = await _score_single_batch(
+        batches[0], system_prompt, batch_index=0, session_id=session_id
+    )
 
-    async def score_with_limit(batch_index: int, batch: List[Dict]):
-        async with semaphore:
-            return await _score_single_batch(batch, config, batch_index=batch_index)
+    if len(batches) == 1:
+        batch_results = [first_result]
+    else:
+        if first_result is None:
+            session_id = f"score-{uuid4().hex}"
+        semaphore = asyncio.Semaphore(max_concurrent_batches)
 
-    batch_results = await asyncio.gather(*(
-        score_with_limit(batch_index, batch)
-        for batch_index, batch in enumerate(batches)
-    ))
+        async def score_with_limit(batch_index: int, batch: List[Dict]):
+            async with semaphore:
+                return await _score_single_batch(
+                    batch,
+                    system_prompt,
+                    batch_index=batch_index,
+                    session_id=session_id,
+                )
+
+        rest_results = await asyncio.gather(
+            *(
+                score_with_limit(batch_index, batch)
+                for batch_index, batch in enumerate(batches[1:], start=1)
+            )
+        )
+        batch_results = [first_result, *rest_results]
 
     all_scores = []
     # 评分失败的新闻id

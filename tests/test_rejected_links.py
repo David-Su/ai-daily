@@ -216,8 +216,12 @@ async def test_successful_omissions_and_unknown_domains_are_rejected_only_in_mem
     ]
     fetch_file = _install_fetch(monkeypatch, tmp_path, entries)
 
-    async def fake_call_llm(_prompt, _tier, response_format=None):
+    async def fake_call_llm(
+        _prompt, _tier, response_format=None, system_prompt=None, session_id=None
+    ):
         assert response_format == {"type": "json_object"}
+        assert system_prompt
+        assert session_id
         return json.dumps(
             {
                 "items": [
@@ -254,8 +258,12 @@ async def test_failed_scoring_batch_is_retried_on_next_fetch_round(
     fetch_file = _install_fetch(monkeypatch, tmp_path, [entry])
     attempts = []
 
-    async def fake_call_llm(prompt, _tier, response_format=None):
+    async def fake_call_llm(
+        prompt, _tier, response_format=None, system_prompt=None, session_id=None
+    ):
         assert entry["title"] in prompt
+        assert system_prompt
+        assert session_id
         attempts.append(prompt)
         if len(attempts) == 1:
             raise asyncio.TimeoutError()
@@ -309,3 +317,57 @@ async def test_push_timeout_type_appears_in_log_and_notification(
     assert len(notifications) == 1
     assert "stage: compose_digest:AI" in notifications[0][0]
     assert "- TimeoutError: " in notifications[0][0]
+
+
+@pytest.mark.asyncio
+async def test_rejected_links_normalize_fragment_and_tracking_params(
+    tmp_path, monkeypatch, clock
+):
+    v2ex_initial = {
+        **_entry("v2ex", content="V2EX topic"),
+        "link": "https://www.v2ex.com/t/1251072#reply0",
+    }
+    v2ex_replied = {
+        **_entry("v2ex-replied", content="V2EX topic updated"),
+        "link": "https://www.v2ex.com/t/1251072#reply5",
+    }
+    utm_initial = {
+        **_entry("utm", content="UTM article"),
+        "link": "https://example.com/news/1?utm_source=rss&utm_medium=feed",
+    }
+    utm_clean = {
+        **_entry("utm-clean", content="UTM article clean"),
+        "link": "https://example.com/news/1",
+    }
+    accepted = {
+        **_entry("kept", content="Valuable AI benchmark report"),
+        "link": "https://www.v2ex.com/t/999999#reply2",
+    }
+    fetch_file = _install_fetch(monkeypatch, tmp_path, [v2ex_initial, utm_initial, accepted])
+
+    scored_calls = []
+
+    async def fake_score_batch(entries):
+        scored_calls.append([item["link"] for item in entries])
+        if len(scored_calls) == 1:
+            return [_scored(entries[2])], [entries[0]["link"], entries[1]["link"]]
+        return [], []
+
+    monkeypatch.setattr(main_module, "score_batch", fake_score_batch)
+
+    await main_module.run_fetch_job()
+
+    assert set(main_module._rejected_links) == {
+        "https://www.v2ex.com/t/1251072",
+        "https://example.com/news/1",
+    }
+    # 原始 entry["link"] 原样入库
+    assert [entry["link"] for entry in read_entries(str(fetch_file))] == [accepted["link"]]
+
+    # 第二轮抓取带不同 #reply5 / 去 utm 后的链接，应全部被拒跳过，不再送评
+    _install_fetch(monkeypatch, tmp_path, [v2ex_replied, utm_clean])
+    monkeypatch.setattr(main_module, "score_batch", fake_score_batch)
+    clock.now += timedelta(hours=2)
+
+    await main_module.run_fetch_job()
+    assert len(scored_calls) == 1

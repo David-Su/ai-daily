@@ -42,6 +42,7 @@ from src.storage import (
     load_recent_notify_titles,
     load_recent_push_titles,
     load_recent_push_titles_for_immediate_push,
+    normalize_url,
     read_entries,
     save_notify_file,
     save_push_file,
@@ -196,9 +197,7 @@ async def run_fetch_job():
     print(f"🔄 Fetch Job | {now_local().strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"{'=' * 50}")
 
-    interval = config.schedule.fetch_interval_minutes
     lookback = config.schedule.fetch_lookback_minutes
-    threshold = lookback + interval
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=lookback)
 
     sources = merge_sources()
@@ -221,7 +220,7 @@ async def run_fetch_job():
 
     fetch_file = get_fetch_file()
 
-    existing_keys = load_existing_dedupe_keys(fetch_file, threshold)
+    existing_keys = load_existing_dedupe_keys(fetch_file, config.filter.keep_days)
 
     fuzzy_enabled = config.dedupe.fuzzy_enabled
     content_threshold = config.dedupe.content_threshold
@@ -236,7 +235,7 @@ async def run_fetch_job():
     for entry in entries:
         if not entry.get("link"):
             continue
-        if entry["link"] in _rejected_links:
+        if normalize_url(entry["link"]) in _rejected_links:
             rejected_skip_count += 1
             continue
         if is_duplicate_entry(entry, existing_keys):
@@ -273,10 +272,21 @@ async def run_fetch_job():
     scored, rejected_links = await score_batch(new_entries)
     scored_at = datetime.now(timezone.utc)
 
-    # 仅保留已声明领域的评分结果。
+    # 仅保留已声明领域的评分结果，未声明领域的条目同样记为被拒。
     configured_domains = set(config.llm.prompts.domains)
+    unknown_domain_links = [
+        entry["link"]
+        for entry in scored
+        if entry["domain"] not in configured_domains and entry.get("link")
+    ]
     scored = [entry for entry in scored if entry["domain"] in configured_domains]
-    _rejected_links.update({link: scored_at for link in rejected_links})
+    _rejected_links.update(
+        {
+            normalize_url(link): scored_at
+            for link in (*rejected_links, *unknown_domain_links)
+            if link
+        }
+    )
 
     is_new_file = not os.path.exists(fetch_file)
     if is_new_file:

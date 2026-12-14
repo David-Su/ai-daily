@@ -6,7 +6,7 @@ sys.path.insert(0, str(ROOT))
 
 from src import config as config_module
 from src.config import initialize_config
-from src.llm import _build_batch_prompt, _get_push_prompt_entries, get_config
+from src.llm import _build_score_user_prompt, _get_push_prompt_entries
 from src.processor import clean_for_llm
 
 
@@ -74,6 +74,6 @@ def test_score_batch_prompt_has_no_image_markup():
             "content": "A\n\n![](https://img.ithome.com/a.jpg)\n\nB",
         }
     ]
-    prompt = _build_batch_prompt(get_config().llm, entries)
+    prompt = _build_score_user_prompt(entries)
     assert "![" not in prompt
     assert '"content":"A\\n\\nB"' in prompt

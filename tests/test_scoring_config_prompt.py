@@ -13,7 +13,12 @@ sys.path.insert(0, str(ROOT))
 
 from src import config as config_module
 from src.config import initialize_config, load_config, merge_sources
-from src.llm import _build_batch_prompt, _parse_score_response
+from src.llm import (
+    SCORE_CONTENT_MAX_CHARS,
+    _build_score_system_prompt,
+    _build_score_user_prompt,
+    _parse_score_response,
+)
 
 
 CONFIG_PATH = ROOT / "config.yaml"
@@ -71,12 +76,15 @@ def test_load_config_rejects_invalid_rejected_ttl_hours(
 
 
 def test_real_config_loads_scoring_limits(initialized_config):
-    assert initialized_config.dedupe.rejected_ttl_hours == 24
-    assert initialized_config.llm.max_prompt_chars == 40000
+    assert initialized_config.filter.min_score == 75
+    assert initialized_config.dedupe.rejected_ttl_hours == 168
+    assert initialized_config.llm.max_prompt_chars == 60000
 
 
 def test_rendered_score_prompt_has_compact_ordered_json_example(initialized_config):
-    prompt = _build_batch_prompt(initialized_config.llm, [{"id": 1}])
+    prompt = _build_score_system_prompt(
+        initialized_config.llm, initialized_config.filter.min_score
+    )
     example = re.search(r'(?m)^\{"items":.*\}$', prompt)
 
     assert example is not None
@@ -86,6 +94,27 @@ def test_rendered_score_prompt_has_compact_ordered_json_example(initialized_conf
     assert example.group() == json.dumps(
         parsed, ensure_ascii=False, separators=(",", ":")
     )
+    assert "score >= 75" in prompt
+    assert "{min_score}" not in prompt
+    assert "{entries_json}" not in prompt
+
+
+def test_score_user_prompt_truncates_content_to_1000_chars():
+    long_content = "x" * 1500
+    payload = _build_score_user_prompt(
+        [
+            {
+                "id": 0,
+                "title": "Long article",
+                "source": "Example",
+                "published": "2026-12-03",
+                "content": long_content,
+            }
+        ]
+    )
+    parsed = json.loads(payload)
+    assert SCORE_CONTENT_MAX_CHARS == 1000
+    assert len(parsed[0]["content"]) == 1000
 
 
 def test_load_config_requires_domain_standard(tmp_path, caplog):
@@ -124,7 +153,7 @@ def test_rendered_score_prompt_embeds_each_domain_standard(initialized_config, t
     prompts = initialized_config.llm.prompts.model_copy(update={"domains": domains})
     llm = initialized_config.llm.model_copy(update={"prompts": prompts})
 
-    prompt = _build_batch_prompt(llm, [{"id": 1}])
+    prompt = _build_score_system_prompt(llm, initialized_config.filter.min_score)
 
     assert "### AI\nAI 领域范围" in prompt
     assert "### Investment\nInvestment 领域范围" in prompt
@@ -132,7 +161,9 @@ def test_rendered_score_prompt_embeds_each_domain_standard(initialized_config, t
 
 
 def test_rendered_score_prompt_declares_json_only_output_once(initialized_config):
-    prompt = _build_batch_prompt(initialized_config.llm, [{"id": 1}])
+    prompt = _build_score_system_prompt(
+        initialized_config.llm, initialized_config.filter.min_score
+    )
     instructions = [
         line for line in prompt.splitlines() if re.search(r"JSON\s*\u5bf9\u8c61", line)
     ]
