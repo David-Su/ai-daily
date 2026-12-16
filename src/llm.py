@@ -138,7 +138,7 @@ async def call_llm(
         # 评分与即时快讯输出简单，默认推理会产生大量推理 token 并拖慢请求
         payload["reasoning_effort"] = "low"
     elif tier == ModelTier.MEDIUM:
-        payload["temperature"] = 0.8
+        payload["temperature"] = 0.6
 
     if response_format is not None:
         payload["response_format"] = response_format
