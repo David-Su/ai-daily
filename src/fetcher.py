@@ -24,6 +24,22 @@ def parse_entry_time(entry) -> Optional[datetime]:
     return None
 
 
+def _extract_entry_content(entry) -> str:
+    """从 description、summary 与 content 中选取 strip 后原始长度最长的非空文本。"""
+    raw_candidates = [
+        getattr(entry, "description", None),
+        getattr(entry, "summary", None),
+    ]
+    for item in getattr(entry, "content", None) or ():
+        value = item.get("value") if isinstance(item, dict) else getattr(item, "value", None)
+        raw_candidates.append(value)
+
+    candidates = [
+        value for value in raw_candidates if isinstance(value, str) and value.strip()
+    ]
+    return max(candidates, key=lambda text: len(text.strip()), default="")
+
+
 async def fetch_single_feed_async(
     feed_info: Dict,
     cutoff_time: datetime,
@@ -75,13 +91,7 @@ async def fetch_single_feed_async(
                 break
 
             # 提取内容
-            content = ""
-            if hasattr(entry, "description"):
-                content = entry.description
-            elif hasattr(entry, "summary"):
-                content = entry.summary
-            elif hasattr(entry, "content"):
-                content = entry.content[0].value if entry.content else ""
+            content = _extract_entry_content(entry)
 
             entries.append(
                 {

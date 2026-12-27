@@ -24,7 +24,7 @@ from src.llm import (
     generate_immediate_push,
     score_batch,
 )
-from src.processor import html_to_markdown
+from src.processor import clean_for_llm, html_to_markdown
 from src.push import send_to_platforms
 from src.source_sync import sync_opml_sources
 from src.storage import (
@@ -226,6 +226,7 @@ async def run_fetch_job():
     content_threshold = config.dedupe.content_threshold
 
     existing_count = len(existing_keys)
+    empty_content_skip_count = 0
     rejected_skip_count = 0
     exact_duplicate_count = 0
     rapidfuzz_duplicate_pair: list[dict[str, str]] = []
@@ -234,6 +235,9 @@ async def run_fetch_job():
 
     for entry in entries:
         if not entry.get("link"):
+            continue
+        if not clean_for_llm(entry.get("content", "")):
+            empty_content_skip_count += 1
             continue
         if normalize_url(entry["link"]) in _rejected_links:
             rejected_skip_count += 1
@@ -249,6 +253,7 @@ async def run_fetch_job():
 
     print(
         f"🆕 新消息 {len(new_entries)} 条 | "
+        f"空正文跳过：{empty_content_skip_count} 条 | "
         f"被拒跳过：{rejected_skip_count} 条 | "
         f"精确去重：{exact_duplicate_count} 条 | "
         f"模糊去重：{len(rapidfuzz_duplicate_pair)} 条 | "

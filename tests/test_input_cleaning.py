@@ -1,11 +1,13 @@
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from src import config as config_module
 from src.config import initialize_config
+from src.fetcher import _extract_entry_content
 from src.llm import _build_score_user_prompt, _get_push_prompt_entries
 from src.processor import clean_for_llm
 
@@ -77,3 +79,53 @@ def test_score_batch_prompt_has_no_image_markup():
     prompt = _build_score_user_prompt(entries)
     assert "![" not in prompt
     assert '"content":"A\\n\\nB"' in prompt
+
+
+def test_extract_entry_content_picks_longest_stripped_candidate():
+    entry_dict_content = SimpleNamespace(
+        description="short",
+        summary="medium summary text",
+        content=[
+            {"value": "tiny"},
+            {"value": "this is the longest content entry body"},
+        ],
+    )
+    assert (
+        _extract_entry_content(entry_dict_content)
+        == "this is the longest content entry body"
+    )
+
+    entry_attr_content = SimpleNamespace(
+        description="short desc",
+        summary="   " + "padded summary" + "   ",
+        content=[SimpleNamespace(value="much longer attribute value body")],
+    )
+    assert _extract_entry_content(entry_attr_content) == "much longer attribute value body"
+
+    entry_desc_longest = SimpleNamespace(
+        description="description is definitely the longest field here",
+        summary="short summary",
+        content=[{"value": "brief"}],
+    )
+    assert (
+        _extract_entry_content(entry_desc_longest)
+        == "description is definitely the longest field here"
+    )
+
+
+def test_extract_entry_content_ignores_blank_and_handles_missing():
+    entry_whitespace = SimpleNamespace(
+        description="          ",
+        summary="ok",
+        content=[{"value": "\n\t  "}],
+    )
+    assert _extract_entry_content(entry_whitespace) == "ok"
+
+    entry_empty = SimpleNamespace(
+        description=None,
+        summary="   ",
+        content=[{"value": ""}, SimpleNamespace(value=None)],
+    )
+    assert _extract_entry_content(entry_empty) == ""
+
+    assert _extract_entry_content(SimpleNamespace()) == ""

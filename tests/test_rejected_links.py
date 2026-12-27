@@ -371,3 +371,56 @@ async def test_rejected_links_normalize_fragment_and_tracking_params(
 
     await main_module.run_fetch_job()
     assert len(scored_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_empty_and_noise_only_content_entries_skip_scoring_without_rejection(
+    tmp_path, monkeypatch, clock, capsys
+):
+    empty_str = {**_entry("empty-str"), "content": ""}
+    whitespace = {**_entry("whitespace"), "content": "  \n\t  "}
+    image_only = {
+        **_entry("image-only"),
+        "content": '<img src="https://img.example.com/a.jpg" alt="cover"/>',
+    }
+    xgo_only = {
+        **_entry("xgo-only"),
+        "content": '<a href="https://xgo.ing">⚡ Powered by xgo.ing</a>',
+    }
+    valid_short = {**_entry("valid-short"), "content": "Short lead."}
+
+    fetch_file = _install_fetch(
+        monkeypatch,
+        tmp_path,
+        [empty_str, whitespace, image_only, xgo_only, valid_short],
+    )
+    scored_calls = []
+
+    async def fake_score_batch(entries):
+        scored_calls.append([item["link"] for item in entries])
+        return [_scored(item) for item in entries], []
+
+    monkeypatch.setattr(main_module, "score_batch", fake_score_batch)
+
+    await main_module.run_fetch_job()
+
+    assert scored_calls == [[valid_short["link"]]]
+    assert [entry["link"] for entry in read_entries(str(fetch_file))] == [valid_short["link"]]
+    assert main_module._rejected_links == {}
+    output = capsys.readouterr().out
+    assert "空正文跳过：4 条" in output
+
+    # 第二轮同一链接补齐正文后，应正常进入评分与入库
+    backfilled = {**_entry("empty-str"), "content": "Real article body now available."}
+    _install_fetch(monkeypatch, tmp_path, [backfilled])
+    monkeypatch.setattr(main_module, "score_batch", fake_score_batch)
+    clock.now += timedelta(hours=2)
+
+    await main_module.run_fetch_job()
+
+    assert scored_calls == [[valid_short["link"]], [backfilled["link"]]]
+    assert [entry["link"] for entry in read_entries(str(fetch_file))] == [
+        valid_short["link"],
+        backfilled["link"],
+    ]
+    assert main_module._rejected_links == {}
